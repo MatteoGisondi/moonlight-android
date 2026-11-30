@@ -1,0 +1,92 @@
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: "0 14 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-release
+
+env:
+  UPSTREAM: moonlight-stream/moonlight-android
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Rebase onto the latest upstream release
+        id: rebase
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          git fetch --quiet "https://github.com/$UPSTREAM.git" "+refs/tags/$latest:refs/tags/$latest"
+          # Fork releases are tagged <upstream tag>-<n>.
+          base=$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-[0-9]*' HEAD)
+          if [ "$base" != "$latest" ]; then
+            old=$(git rev-parse HEAD)
+            patches=$(git rev-list --reverse --no-merges "$base..HEAD")
+            git checkout --quiet --detach "$latest"
+            for c in $patches; do
+              GIT_COMMITTER_NAME=$(git show -s --format=%cn "$c") \
+              GIT_COMMITTER_EMAIL=$(git show -s --format=%ce "$c") \
+              GIT_COMMITTER_DATE=$(git show -s --format=%cI "$c") \
+                git cherry-pick --empty=drop "$c"
+            done
+            git push --force-with-lease="$GITHUB_REF_NAME:$old" origin "HEAD:$GITHUB_REF_NAME"
+          fi
+          echo "upstream=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Pick the release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          upstream=${{ steps.rebase.outputs.upstream }}
+          if [ -n "$(git tag --points-at HEAD --list "$upstream-[0-9]*")" ]; then
+            echo "HEAD is already released"
+            exit 0
+          fi
+          n=$(git tag --list "$upstream-[0-9]*" | sed "s/^$upstream-//" | sort -n | tail -1)
+          echo "tag=$upstream-$(( ${n:-0} + 1 ))" >> "$GITHUB_OUTPUT"
+
+      - if: steps.tag.outputs.tag
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Build
+        if: steps.tag.outputs.tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive
+          # Obtainium matches the release tag against the installed versionName.
+          sed -i "s/versionName \".*\"/versionName \"${TAG#v}\"/" app/build.gradle
+          ./gradlew assembleNonRootRelease
+
+      - name: Sign and release
+        if: steps.tag.outputs.tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          UPSTREAM_TAG: ${{ steps.rebase.outputs.upstream }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          "$tools/zipalign" -f -P 16 4 app/build/outputs/apk/nonRoot/release/app-nonRoot-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-pass env:KEYSTORE_PASSWORD \
+            --out moonlight-nonRoot-release.apk "$RUNNER_TEMP/aligned.apk"
+          gh release create "$TAG" moonlight-nonRoot-release.apk --target "$(git rev-parse HEAD)" \
+            --title "$TAG" --notes "Moonlight $UPSTREAM_TAG with the DualSense hid-generic fix."
